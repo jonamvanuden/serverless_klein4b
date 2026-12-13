@@ -1,4 +1,4 @@
-# serverless_klein
+# serverless_klein4b
 
 RunPod serverless worker: **FLUX.2 [klein] 4B** (distilled) behind the same OpenAI-style image API that DeepInfra serves.
 It works with storyteller (and any OpenAI image client) unchanged: text-to-image, and edits with **1–4 reference images**.

@@ -40,7 +40,7 @@ MODEL_ID = os.environ.get("MODEL_ID", "flux2-klein-4b")
 COMFY_LOG = "/tmp/comfyui.log"
 FETCH_TIMEOUT = 60
 
-app = FastAPI(title="serverless_klein")
+app = FastAPI(title="serverless_klein4b")
 state = {"ready": False, "error": None}
 
 
