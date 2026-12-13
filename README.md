@@ -1,0 +1,68 @@
+# serverless_klein
+
+RunPod serverless worker: **FLUX.2 [klein] 4B** (distilled) behind the same OpenAI-style image API that DeepInfra serves.
+It works with storyteller (and any OpenAI image client) unchanged: text-to-image, and edits with **1–4 reference images**.
+Inside, it runs ComfyUI with the graph from the official *Flux.2 Klein 4B Distilled* templates: 4 steps, CFG 1, euler,
+and each reference chained through `ReferenceLatent`.
+
+## API
+
+| Route | Body | Does |
+|---|---|---|
+| `POST /v1/images/generations` (also `/v1/openai/images/generations`) | JSON `{prompt, size?, n?, seed?, response_format?, steps?}` | text to image |
+| `POST /v1/images/edits` (also `/v1/openai/images/edits`) | multipart: `image` (1–4 files: repeat the field, or use `image[]`), `prompt`, `size?`, `n?`, `seed?` — or JSON with `image` as base64 / data URI / URL, or a list | new image from references |
+| `GET /v1/models` | | lists `flux2-klein-4b` |
+| `GET /ping` | | 204 while starting, 200 when ready (the load balancer's health check) |
+
+- Response: `{"created": …, "data": [{"b64_json": "<png>"}]}` (`response_format: "url"` gives a data URI in `url`).
+- `size`: e.g. `768x1344`, rounded to multiples of 16, 256–2048. The output is always the requested size, even when reference 1 is square.
+- References are image 1, image 2, … in the order sent, so prompts can say "the man from image 1 in the setting of image 3".
+- `model` is accepted and ignored: this worker serves one model.
+- Errors: `{"error": {"message", "type"}}` with 400 (bad input), 500 (generation failed, with the reason), 503 (still starting).
+
+## Setup
+
+1. **Models on the network volume**, where the pod already has them (`/workspace/runpod-slim/ComfyUI/models`):
+   `diffusion_models/flux-2-klein-4b.safetensors`, `text_encoders/qwen_3_4b.safetensors`, `vae/flux2-vae.safetensors`.
+   Serverless mounts the volume at `/runpod-volume`, and `entrypoint.sh` links ComfyUI's models folder there
+   (set `MODELS_DIR` for another location). Other file names: set `KLEIN_UNET` / `KLEIN_CLIP` / `KLEIN_VAE`.
+2. **Endpoint:** New endpoint → from this GitHub repo → endpoint type **Load balancer** (not Queue).
+   - GPU: 5090 (32 GB; Klein 4B bf16 plus the text encoder fits easily). Attach the network volume, so the endpoint runs in its datacenter.
+   - Expose HTTP port **80**; env `PORT=80`, `PORT_HEALTH=80` (both are in the image already). Health check path `/ping`.
+   - Active workers 0, a short idle timeout (e.g. 60 s) and FlashBoot on.
+3. **Call it** at `https://<ENDPOINT_ID>.api.runpod.ai/v1/images/...` with `Authorization: Bearer <RUNPOD_API_KEY>`.
+
+The first request after idle waits for a cold start: container start, ComfyUI start and the models loading. At start-up the
+worker loads the models with one tiny 1-step render (`WARMUP=0` turns that off) and only then answers `/ping` with 200, so
+the load balancer never sends a request to a worker that is still loading.
+
+## storyteller
+
+```bash
+STORYTELLER_IMAGE_PROVIDER=local
+STORYTELLER_IMAGE_URL=https://<ENDPOINT_ID>.api.runpod.ai
+STORYTELLER_IMAGE_KEY=<RUNPOD_API_KEY>
+```
+
+Text-to-image and the current one-image model sheet work as they are. To send the characters and location as separate references
+(1–4 images, which Klein handles natively), storyteller needs a small change to send several `image` fields.
+
+```bash
+curl https://$ENDPOINT_ID.api.runpod.ai/v1/images/edits -H "Authorization: Bearer $RUNPOD_API_KEY" \
+  -F prompt="Daniel from image 1 kneels in the rain outside the factory from image 2, manga panel, heavy ink" \
+  -F size=768x1344 -F image=@daniel.png -F image=@factory.png | jq -r '.data[0].b64_json' | base64 -d > panel.png
+```
+
+## Settings (env)
+
+| Var | Default | |
+|---|---|---|
+| `KLEIN_STEPS` / `KLEIN_CFG` / `KLEIN_SAMPLER` | 4 / 1 / euler | distilled-template settings |
+| `KLEIN_REF_MEGAPIXELS` / `KLEIN_REF_UPSCALE` | 1 / nearest-exact | how references are scaled before encoding, as in the template |
+| `KLEIN_MAX_REFS` / `MAX_N` | 4 / 4 | limits per request |
+| `JOB_TIMEOUT` | 300 | seconds per image |
+| `WARMUP` | 1 | load the models before reporting healthy |
+
+## Test locally (no GPU)
+
+`python tests/test_server.py` runs the API against a fake ComfyUI (needs `fastapi httpx python-multipart requests`).
