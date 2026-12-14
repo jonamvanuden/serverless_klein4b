@@ -53,6 +53,17 @@ curl https://$ENDPOINT_ID.api.runpod.ai/v1/images/edits -H "Authorization: Beare
   -F size=768x1344 -F image=@daniel.png -F image=@factory.png | jq -r '.data[0].b64_json' | base64 -d > panel.png
 ```
 
+## Music: ACE-Step 1.5 (same server)
+
+`POST /v1/inference/{model}` takes DeepInfra's ACE-Step body (`{prompt, lyrics?, duration?, seed?, bpm?, keyscale?}`, the
+model in the path is ignored) and answers `{"audio": "<base64 mp3>"}`. It runs the official ACE-Step 1.5 turbo graph
+(`music.py`: 8 steps, cfg 1) in the same ComfyUI, so storyteller's *Music generation: LOCAL* needs no second server.
+Model files (ComfyUI `models` or `extra_model_paths.yaml`), names overridable with `ACE_UNET` / `ACE_CLIP1` / `ACE_CLIP2` / `ACE_VAE`:
+`diffusion_models/acestep_v1.5_turbo.safetensors`, `text_encoders/qwen_0.6b_ace15.safetensors`,
+`text_encoders/qwen_1.7b_ace15.safetensors`, `vae/ace_1.5_vae.safetensors`
+(from [Comfy-Org/ace_step_1.5_ComfyUI_files](https://huggingface.co/Comfy-Org/ace_step_1.5_ComfyUI_files)). Music only needs
+ComfyUI up, not the Klein warm-up; `MUSIC_TIMEOUT` (900 s) per score.
+
 ## Settings (env)
 
 | Var | Default | |

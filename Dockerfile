@@ -25,7 +25,7 @@ RUN cd /comfyui && grep -rq "class ReferenceLatent" comfy_extras/ && grep -rq "F
 
 # Models live on the network volume; entrypoint.sh links /comfyui/models to them.
 ENV PORT=80 PORT_HEALTH=80
-COPY workflow.py server.py /app/
+COPY workflow.py music.py server.py /app/
 COPY entrypoint.sh /entrypoint.sh
 RUN chmod +x /entrypoint.sh
 EXPOSE 80

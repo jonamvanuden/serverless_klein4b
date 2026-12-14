@@ -9,6 +9,8 @@ Made for a RunPod *load balancing* serverless endpoint (requests go straight to 
   POST /v1/images/edits               multipart: image (1-4 files, repeat the field or use image[]), prompt, size?, n?, seed?
                                       or JSON with "image": base64 / data URI / URL, or a list of them
   POST /v1/openai/images/edits        same
+  POST /v1/inference/{model}          music, DeepInfra's ACE-Step API: JSON {prompt (style tags), lyrics?, duration?, seed?,
+                                      bpm?, keyscale?, response_format?}  ->  {"audio": "<base64 mp3>"} (ACE-Step 1.5 turbo, music.py)
 
 Response (like DeepInfra/OpenAI): {"created": <unix>, "data": [{"b64_json": "<png>"}]}
 With response_format=url the image comes back as a data: URI in "url" (there is no file host).
@@ -27,11 +29,13 @@ import requests
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response
 
+import music
 import workflow
 
 COMFY = os.environ.get("COMFY_URL", "http://127.0.0.1:8188")
 INPUT_DIR = os.environ.get("COMFY_INPUT_DIR", "/comfyui/input")
 JOB_TIMEOUT = float(os.environ.get("JOB_TIMEOUT", "300"))
+MUSIC_TIMEOUT = float(os.environ.get("MUSIC_TIMEOUT", "900"))
 POLL_INTERVAL = float(os.environ.get("POLL_INTERVAL", "0.25"))
 COMFY_START_TIMEOUT = float(os.environ.get("COMFY_START_TIMEOUT", "900"))
 WARMUP = os.environ.get("WARMUP", "1") != "0"
@@ -72,13 +76,14 @@ def comfy_up() -> bool:
         return False
 
 
-def run_graph(graph: dict) -> bytes:
-    """Queue one prompt, wait for it, return the first saved image (PNG bytes)."""
+def run_graph(graph: dict, kind: str = "images", timeout: float | None = None) -> bytes:
+    """Queue one prompt, wait for it, return the first saved output file: an image (PNG) or, with kind="audio", the audio file."""
     r = requests.post(f"{COMFY}/prompt", json={"prompt": graph, "client_id": str(uuid.uuid4())}, timeout=30)
     if not r.ok:
         raise ApiError(500, f"ComfyUI rejected the workflow ({r.status_code}): {r.text[:1500]}", "server_error")
     pid = r.json()["prompt_id"]
-    deadline = time.time() + JOB_TIMEOUT
+    limit = timeout or JOB_TIMEOUT
+    deadline = time.time() + limit
     while time.time() < deadline:
         h = requests.get(f"{COMFY}/history/{pid}", timeout=30)
         entry = h.json().get(pid) if h.ok else None
@@ -88,14 +93,14 @@ def run_graph(graph: dict) -> bytes:
                 msgs = [m[1].get("exception_message", "") for m in status.get("messages", []) if m and m[0] == "execution_error"]
                 raise ApiError(500, "generation failed: " + ("; ".join(filter(None, msgs)) or "see worker log"), "server_error")
             for out in entry.get("outputs", {}).values():
-                for img in out.get("images", []):
+                for img in out.get(kind, []):
                     v = requests.get(f"{COMFY}/view", params={"filename": img["filename"], "subfolder": img.get("subfolder", ""), "type": img.get("type", "output")}, timeout=60)
                     if v.ok:
                         return v.content
             if status.get("completed"):
-                raise ApiError(500, "ComfyUI finished without an image", "server_error")
+                raise ApiError(500, "ComfyUI finished without " + ("audio" if kind == "audio" else "an image"), "server_error")
         time.sleep(POLL_INTERVAL)
-    raise ApiError(504, f"generation timed out after {JOB_TIMEOUT:.0f}s", "server_error")
+    raise ApiError(504, f"generation timed out after {limit:.0f}s", "server_error")
 
 
 def generate(prompt: str, size: str | None, n: int, seed: int | None, refs: list[bytes], steps: int | None) -> list[bytes]:
@@ -261,3 +266,48 @@ async def generations(request: Request):
 @app.post("/v1/openai/images/edits")
 async def image_edits(request: Request):
     return await handle(request, edits=True)
+
+
+# ---------- music (ACE-Step 1.5 turbo) ----------
+
+def compose(fields: dict) -> bytes:
+    """One MP3 from style tags (+ lyrics). Needs ComfyUI up, not the Klein warm-up: music works even if images don't."""
+    if not comfy_up():
+        raise ApiError(503, "ComfyUI is not running", "server_error")
+    seconds = fields.get("duration", fields.get("seconds", 60))
+    try:
+        seconds = float(seconds)
+    except (TypeError, ValueError):
+        raise ApiError(400, "duration must be a number of seconds")
+    seed = as_int(fields.get("seed"), "seed")
+    lyrics = str(fields.get("lyrics") or "")
+    if fields.get("instrumental") is True or lyrics.strip().lower() in ("", "[instrumental]"):
+        lyrics = "[Instrumental]"
+    try:
+        graph = music.build(
+            str(fields.get("prompt") or fields.get("tags") or ""),
+            lyrics,
+            seconds,
+            seed if seed is not None else random.randrange(2**48),
+            bpm=as_int(fields.get("bpm"), "bpm", 120),
+            keyscale=str(fields.get("keyscale") or "C major"),
+            timesignature=str(fields.get("timesignature") or "4"),
+            language=str(fields.get("language") or "en"),
+            steps=as_int(fields.get("steps"), "steps"),
+        )
+    except ValueError as e:
+        raise ApiError(400, str(e))
+    return run_graph(graph, kind="audio", timeout=MUSIC_TIMEOUT)
+
+
+@app.post("/v1/inference/{model:path}")
+async def inference(model: str, request: Request):
+    try:
+        fields = await request.json()
+    except Exception:
+        raise ApiError(400, "send JSON: {prompt, lyrics?, duration?}")
+    if not isinstance(fields, dict):
+        raise ApiError(400, "send a JSON object")
+    audio = await asyncio.to_thread(compose, fields)
+    return {"audio": base64.b64encode(audio).decode(), "content_type": "audio/mpeg", "model": music.MODEL_ID,
+            "inference_status": {"status": "succeeded", "cost": 0}}

@@ -7,7 +7,8 @@ os.environ.update(COMFY_URL="http://127.0.0.1:18189", COMFY_INPUT_DIR=f"{tmp}/in
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 PNG = b"\x89PNG\r\n\x1a\nFAKE"
 seen = {"prompts": [], "inputs_at_queue": []}
-mode = {"fail": False}
+mode = {"fail": False, "audio": False}
+MP3 = b"ID3FAKEMP3"
 
 
 class Fake(http.server.BaseHTTPRequestHandler):
@@ -21,10 +22,16 @@ class Fake(http.server.BaseHTTPRequestHandler):
             if mode["fail"]:
                 return self._json(200, {"p": {"status": {"status_str": "error", "completed": False,
                     "messages": [["execution_error", {"exception_message": "CUDA out of memory"}]]}, "outputs": {}}})
+            if mode["audio"]:
+                return self._json(200, {"p": {"status": {"status_str": "success", "completed": True},
+                    "outputs": {"save": {"audio": [{"filename": "ace_00001_.mp3", "subfolder": "music", "type": "output"}]}}}})
             return self._json(200, {"p": {"status": {"status_str": "success", "completed": True},
                 "outputs": {"save": {"images": [{"filename": "klein_00001_.png", "subfolder": "", "type": "output"}]}}}})
         if self.path.startswith("/view"):
             q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            if mode["audio"]:
+                assert q["filename"] == ["ace_00001_.mp3"] and q["subfolder"] == ["music"]
+                self.send_response(200); self.send_header("Content-Type", "audio/mpeg"); self.end_headers(); return self.wfile.write(MP3)
             assert q["filename"] == ["klein_00001_.png"]
             self.send_response(200); self.send_header("Content-Type", "image/png"); self.end_headers(); return self.wfile.write(PNG)
     def do_POST(self):
@@ -127,5 +134,33 @@ assert workflow.parse_size("770x1340") == (768, 1344)
 assert workflow.parse_size("100x5000") == (256, 2048)
 assert workflow.parse_size(None) == (1024, 1024)
 assert c.get("/v1/models").json()["data"][0]["id"] == "flux2-klein-4b"
+
+# 8. music: DeepInfra's ACE-Step body (storyteller's exact request) -> base64 MP3 from the ACE-Step 1.5 graph
+import music
+mode["audio"] = True
+body = {"prompt": "dark synthwave, tense, cinematic", "lyrics": "[instrumental]", "instrumental": True, "duration": 47, "response_format": "mp3"}
+r = c.post("/v1/inference/ACE-Step/acestep-v15-xl-sft", json=body)
+assert r.status_code == 200, r.text
+assert base64.b64decode(r.json()["audio"]) == MP3 and r.json()["inference_status"]["cost"] == 0
+g = seen["prompts"].pop()
+assert g["encode"]["class_type"] == "TextEncodeAceStepAudio1.5"
+assert g["encode"]["inputs"]["tags"] == "dark synthwave, tense, cinematic" and g["encode"]["inputs"]["lyrics"] == "[Instrumental]"
+assert g["encode"]["inputs"]["duration"] == 47.0 and g["latent"]["inputs"]["seconds"] == 47.0
+assert g["unet"]["inputs"]["unet_name"] == "acestep_v1.5_turbo.safetensors"
+assert g["clip"]["inputs"] == {"clip_name1": "qwen_0.6b_ace15.safetensors", "clip_name2": "qwen_1.7b_ace15.safetensors", "type": "ace", "device": "default"}
+assert g["sample"]["inputs"]["steps"] == 8 and g["sample"]["inputs"]["cfg"] == 1.0
+assert g["save"]["class_type"] == "SaveAudioMP3"
+# storyteller's fallback body without duration still works (60 s default); bad input is a 400, not a crash
+assert c.post("/v1/inference/x", json={"prompt": "lofi", "lyrics": "[instrumental]", "response_format": "mp3"}).status_code == 200
+assert seen["prompts"].pop()["latent"]["inputs"]["seconds"] == 60.0
+assert c.post("/v1/inference/x", json={"prompt": ""}).status_code == 400
+assert c.post("/v1/inference/x", json={"prompt": "p", "duration": 5000}).status_code == 400
+assert c.post("/v1/inference/x", json={"prompt": "p", "keyscale": "H dur"}).status_code == 400
+# a failed ComfyUI run gives the reason
+mode["fail"] = True
+r = c.post("/v1/inference/x", json={"prompt": "p", "duration": 10})
+assert r.status_code == 500 and "CUDA out of memory" in r.json()["error"]["message"], r.text
+mode["fail"] = False
+mode["audio"] = False
 
 print("ok: all server tests passed")
