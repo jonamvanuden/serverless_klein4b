@@ -7,8 +7,9 @@ os.environ.update(COMFY_URL="http://127.0.0.1:18189", COMFY_INPUT_DIR=f"{tmp}/in
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 PNG = b"\x89PNG\r\n\x1a\nFAKE"
 seen = {"prompts": [], "inputs_at_queue": []}
-mode = {"fail": False, "audio": False}
+mode = {"fail": False, "audio": False, "video": False}
 MP3 = b"ID3FAKEMP3"
+MP4 = b"\x00\x00\x00\x18ftypmp42FAKE"
 
 
 class Fake(http.server.BaseHTTPRequestHandler):
@@ -22,6 +23,9 @@ class Fake(http.server.BaseHTTPRequestHandler):
             if mode["fail"]:
                 return self._json(200, {"p": {"status": {"status_str": "error", "completed": False,
                     "messages": [["execution_error", {"exception_message": "CUDA out of memory"}]]}, "outputs": {}}})
+            if mode["video"]:  # SaveVideo reports its file under "images" (with animated: true)
+                return self._json(200, {"p": {"status": {"status_str": "success", "completed": True},
+                    "outputs": {"save": {"images": [{"filename": "wan_00001_.mp4", "subfolder": "video", "type": "output"}], "animated": [True]}}}})
             if mode["audio"]:
                 return self._json(200, {"p": {"status": {"status_str": "success", "completed": True},
                     "outputs": {"save": {"audio": [{"filename": "ace_00001_.mp3", "subfolder": "music", "type": "output"}]}}}})
@@ -29,6 +33,9 @@ class Fake(http.server.BaseHTTPRequestHandler):
                 "outputs": {"save": {"images": [{"filename": "klein_00001_.png", "subfolder": "", "type": "output"}]}}}})
         if self.path.startswith("/view"):
             q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            if mode["video"]:
+                assert q["filename"] == ["wan_00001_.mp4"] and q["subfolder"] == ["video"]
+                self.send_response(200); self.send_header("Content-Type", "video/mp4"); self.end_headers(); return self.wfile.write(MP4)
             if mode["audio"]:
                 assert q["filename"] == ["ace_00001_.mp3"] and q["subfolder"] == ["music"]
                 self.send_response(200); self.send_header("Content-Type", "audio/mpeg"); self.end_headers(); return self.wfile.write(MP3)
@@ -162,5 +169,45 @@ r = c.post("/v1/inference/x", json={"prompt": "p", "duration": 10})
 assert r.status_code == 500 and "CUDA out of memory" in r.json()["error"]["message"], r.text
 mode["fail"] = False
 mode["audio"] = False
+
+# 9. video: Wan 2.2 14B image-to-video, storyteller's exact body -> base64 MP4, 3 s = 49 frames at 16 fps
+import video
+mode["video"] = True
+start = base64.b64encode(b"PANEL").decode()
+body = {"prompt": "her hair moves in the wind, rain falls", "image": "data:image/png;base64," + start, "size": "480x832", "seconds": 3, "seed": 5}
+r = c.post("/v1/videos/generations", json=body)
+assert r.status_code == 200, r.text
+d = r.json()
+assert base64.b64decode(d["data"][0]["b64_json"]) == MP4 and d["content_type"] == "video/mp4"
+assert d["frames"] == 49 and d["fps"] == 16 and d["seconds"] == 3.062
+g = seen["prompts"].pop()
+assert g["start"]["class_type"] == "LoadImage" and seen["inputs_at_queue"][-1] == [g["start"]["inputs"]["image"]]
+assert os.listdir(f"{tmp}/in") == []  # the start image is cleaned up afterwards
+assert g["i2v"]["class_type"] == "WanImageToVideo" and g["i2v"]["inputs"]["start_image"] == ["start", 0]
+assert (g["i2v"]["inputs"]["width"], g["i2v"]["inputs"]["height"], g["i2v"]["inputs"]["length"]) == (480, 832, 49)
+assert g["high_unet"]["inputs"]["unet_name"] == "wan2.2_i2v_high_noise_14B_fp8_scaled.safetensors"
+assert g["low_unet"]["inputs"]["unet_name"] == "wan2.2_i2v_low_noise_14B_fp8_scaled.safetensors"
+assert g["high_lora"]["inputs"]["lora_name"].endswith("high_noise.safetensors") and g["high_shift"]["inputs"]["model"] == ["high_lora", 0]
+assert g["clip"]["inputs"] == {"clip_name": "umt5_xxl_fp8_e4m3fn_scaled.safetensors", "type": "wan", "device": "default"}
+hi, lo = g["sample_high"]["inputs"], g["sample_low"]["inputs"]
+assert hi["model"] == ["high_shift", 0] and lo["model"] == ["low_shift", 0]
+assert (hi["steps"], hi["cfg"], hi["start_at_step"], hi["end_at_step"], hi["noise_seed"]) == (4, 1.0, 0, 2, 5)
+assert lo["start_at_step"] == 2 and lo["latent_image"] == ["sample_high", 0] and lo["add_noise"] == "disable"
+assert g["pos"]["inputs"]["text"] == body["prompt"] and g["video"]["inputs"]["fps"] == 16.0
+assert g["save"]["class_type"] == "SaveVideo" and g["save"]["inputs"]["format"] == "mp4"
+# multipart upload works too; frames are always 4n+1
+r = c.post("/v1/videos/generations", data={"prompt": "p", "seconds": "2"}, files=[("image", ("s.png", io.BytesIO(b"S"), "image/png"))])
+assert r.status_code == 200 and seen["prompts"].pop()["i2v"]["inputs"]["length"] == 33
+assert video.frames_for(3) == 49 and video.parse_size("830x478") == (832, 480)
+# bad input -> 400; no start image -> 400; ComfyUI failure -> 500 with the reason
+assert c.post("/v1/videos/generations", json={"prompt": "p"}).status_code == 400
+assert c.post("/v1/videos/generations", json={"prompt": "", "image": start}).status_code == 400
+assert c.post("/v1/videos/generations", json={"prompt": "p", "image": start, "seconds": 30}).status_code == 400
+assert c.post("/v1/videos/generations", json={"prompt": "p", "image": start, "size": "4000x4000"}).status_code == 400
+mode["fail"] = True
+r = c.post("/v1/videos/generations", json={"prompt": "p", "image": start})
+assert r.status_code == 500 and "CUDA out of memory" in r.json()["error"]["message"], r.text
+mode["fail"] = False
+mode["video"] = False
 
 print("ok: all server tests passed")

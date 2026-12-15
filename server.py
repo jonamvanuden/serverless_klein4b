@@ -9,6 +9,8 @@ Made for a RunPod *load balancing* serverless endpoint (requests go straight to 
   POST /v1/images/edits               multipart: image (1-4 files, repeat the field or use image[]), prompt, size?, n?, seed?
                                       or JSON with "image": base64 / data URI / URL, or a list of them
   POST /v1/openai/images/edits        same
+  POST /v1/videos/generations        video, Wan 2.2 14B image-to-video: JSON {prompt, image (base64 / data URI / URL), size?,
+                                      seconds?, seed?, steps?, negative_prompt?}  ->  {"data": [{"b64_json": "<mp4>"}], ...} (video.py)
   POST /v1/inference/{model}          music, DeepInfra's ACE-Step API: JSON {prompt (style tags), lyrics?, duration?, seed?,
                                       bpm?, keyscale?, response_format?}  ->  {"audio": "<base64 mp3>"} (ACE-Step 1.5 turbo, music.py)
 
@@ -30,12 +32,14 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response
 
 import music
+import video
 import workflow
 
 COMFY = os.environ.get("COMFY_URL", "http://127.0.0.1:8188")
 INPUT_DIR = os.environ.get("COMFY_INPUT_DIR", "/comfyui/input")
 JOB_TIMEOUT = float(os.environ.get("JOB_TIMEOUT", "300"))
 MUSIC_TIMEOUT = float(os.environ.get("MUSIC_TIMEOUT", "900"))
+VIDEO_TIMEOUT = float(os.environ.get("VIDEO_TIMEOUT", "1800"))
 POLL_INTERVAL = float(os.environ.get("POLL_INTERVAL", "0.25"))
 COMFY_START_TIMEOUT = float(os.environ.get("COMFY_START_TIMEOUT", "900"))
 WARMUP = os.environ.get("WARMUP", "1") != "0"
@@ -76,8 +80,10 @@ def comfy_up() -> bool:
         return False
 
 
-def run_graph(graph: dict, kind: str = "images", timeout: float | None = None) -> bytes:
-    """Queue one prompt, wait for it, return the first saved output file: an image (PNG) or, with kind="audio", the audio file."""
+def run_graph(graph: dict, kind: str | tuple = "images", timeout: float | None = None) -> bytes:
+    """Queue one prompt, wait for it, return the first saved output file: an image (PNG), with kind="audio" the audio
+    file, with a tuple the first output under any of those keys (SaveVideo reports its file under "images" or "videos")."""
+    kinds = (kind,) if isinstance(kind, str) else tuple(kind)
     r = requests.post(f"{COMFY}/prompt", json={"prompt": graph, "client_id": str(uuid.uuid4())}, timeout=30)
     if not r.ok:
         raise ApiError(500, f"ComfyUI rejected the workflow ({r.status_code}): {r.text[:1500]}", "server_error")
@@ -93,12 +99,12 @@ def run_graph(graph: dict, kind: str = "images", timeout: float | None = None) -
                 msgs = [m[1].get("exception_message", "") for m in status.get("messages", []) if m and m[0] == "execution_error"]
                 raise ApiError(500, "generation failed: " + ("; ".join(filter(None, msgs)) or "see worker log"), "server_error")
             for out in entry.get("outputs", {}).values():
-                for img in out.get(kind, []):
+                for img in [f for k in kinds for f in out.get(k, [])]:
                     v = requests.get(f"{COMFY}/view", params={"filename": img["filename"], "subfolder": img.get("subfolder", ""), "type": img.get("type", "output")}, timeout=60)
                     if v.ok:
                         return v.content
             if status.get("completed"):
-                raise ApiError(500, "ComfyUI finished without " + ("audio" if kind == "audio" else "an image"), "server_error")
+                raise ApiError(500, "ComfyUI finished without " + ("audio" if kinds == ("audio",) else "a video" if "videos" in kinds else "an image"), "server_error")
         time.sleep(POLL_INTERVAL)
     raise ApiError(504, f"generation timed out after {limit:.0f}s", "server_error")
 
@@ -311,3 +317,54 @@ async def inference(model: str, request: Request):
     audio = await asyncio.to_thread(compose, fields)
     return {"audio": base64.b64encode(audio).decode(), "content_type": "audio/mpeg", "model": music.MODEL_ID,
             "inference_status": {"status": "succeeded", "cost": 0}}
+
+
+# ---------- video (Wan 2.2 14B image-to-video) ----------
+
+def animate(fields: dict, image: bytes) -> bytes:
+    """One MP4 from a start image + motion prompt. Like music it needs ComfyUI up, not the Klein warm-up."""
+    if not comfy_up():
+        raise ApiError(503, "ComfyUI is not running", "server_error")
+    seconds = fields.get("seconds", fields.get("duration", 3))
+    try:
+        seconds = float(seconds)
+    except (TypeError, ValueError):
+        raise ApiError(400, "seconds must be a number")
+    seed = as_int(fields.get("seed"), "seed")
+    try:
+        w, h = video.parse_size(fields.get("size"))
+    except ValueError as e:
+        raise ApiError(400, str(e))
+    os.makedirs(INPUT_DIR, exist_ok=True)
+    name = f"start_{uuid.uuid4().hex}.png"
+    path = os.path.join(INPUT_DIR, name)
+    try:
+        with open(path, "wb") as f:
+            f.write(image)
+        try:
+            graph = video.build(str(fields.get("prompt") or ""), name, w, h, seconds,
+                                seed if seed is not None else random.randrange(2**48),
+                                negative=str(fields.get("negative_prompt") or "") or None,
+                                steps=as_int(fields.get("steps"), "steps"))
+        except ValueError as e:
+            raise ApiError(400, str(e))
+        return run_graph(graph, kind=("videos", "images", "gifs"), timeout=VIDEO_TIMEOUT)
+    finally:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
+@app.post("/v1/videos/generations")
+@app.post("/v1/video/generations")
+async def videos(request: Request):
+    fields, imgs = await read_body(request)
+    if not imgs:
+        raise ApiError(400, "send the start image as \"image\" (base64, data URI, URL or a file upload)")
+    clip = await asyncio.to_thread(animate, fields, imgs[0])
+    seconds = float(fields.get("seconds", fields.get("duration", 3)) or 3)
+    frames = video.frames_for(seconds)
+    return {"created": int(time.time()), "model": video.MODEL_ID, "content_type": "video/mp4",
+            "fps": video.FPS, "frames": frames, "seconds": round(frames / video.FPS, 3),
+            "data": [{"b64_json": base64.b64encode(clip).decode()}]}

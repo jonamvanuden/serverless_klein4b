@@ -64,6 +64,20 @@ Model files (ComfyUI `models` or `extra_model_paths.yaml`), names overridable wi
 (from [Comfy-Org/ace_step_1.5_ComfyUI_files](https://huggingface.co/Comfy-Org/ace_step_1.5_ComfyUI_files)). Music only needs
 ComfyUI up, not the Klein warm-up; `MUSIC_TIMEOUT` (900 s) per score.
 
+## Video: Wan 2.2 14B image-to-video (same server)
+
+`POST /v1/videos/generations` takes JSON `{prompt, image, size?, seconds?, seed?, steps?, negative_prompt?}` (`image` as
+base64 / data URI / URL, or a multipart file) and answers `{"data": [{"b64_json": "<mp4>"}], "fps": 16, "frames": 49, "seconds": 3.062}`.
+The image is frame 0 of the clip. It runs the official *Wan2.2 14B I2V* graph with the LightX2V 4-step LoRAs (`video.py`:
+high-noise expert for steps 0–2, low-noise for 2–4, cfg 1, shift 5) in the same ComfyUI; storyteller's *Add animations* uses it.
+Default size `480x832`, 3 s = 49 frames at 16 fps (Wan wants 4n+1 frames). `VIDEO_TIMEOUT` (1800 s) per clip.
+Model files, names overridable with `WAN_UNET_HIGH` / `WAN_UNET_LOW` / `WAN_CLIP` / `WAN_VAE` / `WAN_LORA_HIGH` / `WAN_LORA_LOW`
+(from [Comfy-Org/Wan_2.2_ComfyUI_Repackaged](https://huggingface.co/Comfy-Org/Wan_2.2_ComfyUI_Repackaged)):
+`diffusion_models/wan2.2_i2v_high_noise_14B_fp8_scaled.safetensors`, `diffusion_models/wan2.2_i2v_low_noise_14B_fp8_scaled.safetensors`,
+`text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors`, `vae/wan_2.1_vae.safetensors`,
+`loras/wan2.2_i2v_lightx2v_4steps_lora_v1_high_noise.safetensors`, `loras/wan2.2_i2v_lightx2v_4steps_lora_v1_low_noise.safetensors`.
+Without the LoRAs (`WAN_LORA_HIGH=` `WAN_LORA_LOW=`) use `WAN_STEPS=20 WAN_CFG=3.5`.
+
 ## Settings (env)
 
 | Var | Default | |
