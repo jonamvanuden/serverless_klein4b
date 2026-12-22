@@ -5,6 +5,14 @@ It works with storyteller (and any OpenAI image client) unchanged: text-to-image
 Inside, it runs ComfyUI with the graph from the official *Flux.2 Klein 4B Distilled* templates: 4 steps, CFG 1, euler,
 and each reference chained through `ReferenceLatent`.
 
+## Project status
+
+This project was developed to evaluate cost-efficient, on-demand GPU inference using RunPod Serverless, avoiding the expense of continuously running dedicated GPU instances.
+
+Testing revealed that GPU availability could be unpredictable, occasionally resulting in extended provisioning delays. Consequently, dedicated GPU instances are currently preferred for production workloads that require predictable availability and throughput.
+
+This repository remains available as a reference implementation.
+
 ## API
 
 | Route | Body | Does |
